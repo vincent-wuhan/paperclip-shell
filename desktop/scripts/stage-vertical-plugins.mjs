@@ -37,6 +37,7 @@ const FULL_PLUGIN_KEYS = [
   "tradewind.bilibili",
   "tradewind.channels",
   "tradewind.douyin",
+  "tradewind.matrix",
   "tradewind.wechat",
   "walker",
   "walker.opskeeper",

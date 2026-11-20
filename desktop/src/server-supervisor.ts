@@ -21,6 +21,7 @@ export const DESKTOP_AUTO_INSTALL_KEYS = [
   "tradewind.bilibili",
   "tradewind.channels",
   "tradewind.douyin",
+  "tradewind.matrix",
   "tradewind.wechat",
   "walker",
   "walker.opskeeper",
