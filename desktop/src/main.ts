@@ -250,6 +250,16 @@ function installMenu(): void {
           click: () => void restartServer(),
         },
         { type: "separator" },
+        {
+          label: "唤起 MatrixMedia 执行面",
+          click: () => {
+            const appPath = process.env.PAPERCLIP_MATRIXMEDIA_APP ?? `${process.env.HOME}/Applications/matrixmedia.app`;
+            void shell.openPath(appPath).then((msg) => {
+              if (msg) log(`MatrixMedia launch: ${msg}`);
+            });
+          },
+        },
+        { type: "separator" },
         { role: "quit" },
       ],
     },
