@@ -32,10 +32,12 @@ const STEP = "stage-vertical-plugins";
 // root). When the profiles file is missing the full key list below is used.
 const FULL_PLUGIN_KEYS = [
   "bb-video",
+  "bb-audio",
   "beacon",
   "tradewind",
   "tradewind.bilibili",
   "tradewind.channels",
+  "tradewind.cockpit",
   "tradewind.douyin",
   "tradewind.matrix",
   "tradewind.wechat",
@@ -87,6 +89,9 @@ function bundleDigest(root) {
   function walk(directory, relative = "") {
     if (relative.split("/").length > 32) throw new Error("bundle exceeds directory depth limit");
     for (const name of readdirSync(directory).sort()) {
+      // Finder 落尘会破坏 digest 稳定性：装配时计入、electron-builder 打包时剔除，
+      // 产物侧 server 校验必炸（2026-11-22 实测 .DS_Store 致 catalog digest mismatch）
+      if (name === ".DS_Store") continue;
       const relativePath = relative ? `${relative}/${name}` : name;
       const file = path.join(directory, name);
       const info = statSync(file);
@@ -129,7 +134,11 @@ for (const key of PLUGIN_KEYS) {
     pkg = { ...pkg, version };
   }
   writeFileSync(path.join(target, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
-  cpSync(path.join(source, "dist"), path.join(target, "dist"), { recursive: true });
+  cpSync(path.join(source, "dist"), path.join(target, "dist"), {
+    recursive: true,
+    // 与 bundleDigest 的 .DS_Store 跳过配套：尘埃文件不进 bundle（见 walk 注释）
+    filter: (src) => !src.endsWith(".DS_Store"),
+  });
   plugins.push({
     key,
     pluginKey: key,
