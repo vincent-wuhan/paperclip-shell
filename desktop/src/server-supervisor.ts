@@ -3,6 +3,7 @@ import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync, 
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadProductProfile } from "./product.js";
 import { serverEntry, serverRoot, dataHome, logsDir, serverLogFile, serverBundledPluginsRoot, bbvideoResourcesRoot, bbvideoHome } from "./paths.js";
 import { resolveUserPath } from "./user-path.js";
 import { ENTRY_ENV, SHIM_ENV, writeNodeShim } from "./node-shim.js";
@@ -16,10 +17,12 @@ import { ENTRY_ENV, SHIM_ENV, writeNodeShim } from "./node-shim.js";
  */
 export const DESKTOP_AUTO_INSTALL_KEYS = [
   "bb-video",
+  "bb-audio",
   "beacon",
   "tradewind",
   "tradewind.bilibili",
   "tradewind.channels",
+  "tradewind.cockpit",
   "tradewind.douyin",
   "tradewind.matrix",
   "tradewind.wechat",
@@ -51,7 +54,9 @@ export interface StartedServer {
 
 const HEALTH_TIMEOUT_MS = Number(process.env.PAPERCLIP_DESKTOP_HEALTH_TIMEOUT_MS ?? 240_000);
 const SHUTDOWN_TIMEOUT_MS = 15_000;
-const DEFAULT_PORT = Number(process.env.PAPERCLIP_DESKTOP_PORT ?? 3187);
+// 端口按产品隔离：product.json（BB_PROFILE 装配）优先，env 次之，默认 3187。
+// 不隔离则多产品共抢 3187，后启动者连不上或互相顶掉（2026-11-22 悦铭/业务台冲突实录）。
+const DEFAULT_PORT = Number(process.env.PAPERCLIP_DESKTOP_PORT ?? loadProductProfile().port ?? 3187);
 
 /**
  * Run scripts/bootstrap-bbvideo.mjs (userData copy of the bundled toolchain

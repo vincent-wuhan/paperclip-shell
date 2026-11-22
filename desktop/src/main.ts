@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertServerStaged, dataHome, logsDir, pluginsDir, serverLogFile, serverRoot } from "./paths.js";
+import { loadProductProfile } from "./product.js";
 import { startServer, type StartedServer } from "./server-supervisor.js";
 import { clearUserPathCache } from "./user-path.js";
 import { errorPage, loadingPage } from "./loading-page.js";
@@ -35,7 +36,21 @@ const CUSTOM_TITLEBAR = process.platform === "darwin";
 // Allow an isolated profile (used by the verifier and by anyone who wants a
 // second, throwaway instance). Must happen before any getPath("userData").
 const userDataOverride = process.env.PAPERCLIP_DESKTOP_USER_DATA?.trim();
-if (userDataOverride) app.setPath("userData", path.resolve(userDataOverride));
+if (userDataOverride) {
+  app.setPath("userData", path.resolve(userDataOverride));
+} else {
+  // Multi-product isolation: without this, every product built from this shell
+  // shares Electron's default userData (package.json name), so e.g. 悦铭视频工坊
+  // would mount the Benyue Console production dataHome/PG/port. product.json
+  // (staged per BB_PROFILE) scopes userData per product; absent = legacy build.
+  const product = loadProductProfile();
+  if (product.userDataName?.trim()) {
+    app.setPath(
+      "userData",
+      path.join(app.getPath("userData"), "..", product.userDataName.trim()),
+    );
+  }
+}
 
 let mainWindow: BrowserWindow | null = null;
 let supervisor: StartedServer | null = null;

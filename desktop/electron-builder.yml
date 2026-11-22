@@ -29,6 +29,10 @@ buildDependenciesFromSource: false
 extraResources:
   - from: build/trayTemplate.png
     to: trayTemplate.png
+  # Per-product identity (userData name + local port) staged by
+  # scripts/stage-product-profile.mjs per BB_PROFILE; read by src/product.ts.
+  - from: resources/product.json
+    to: product.json
   - from: resources/plugins
     to: plugins
   # First-party vertical plugin bundles the server auto-installs from

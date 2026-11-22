@@ -144,6 +144,12 @@ if (!zhPackRoot) {
 // scripts/stage-vertical-plugins.mjs and docs/bundled-vertical-plugins.md.
 run(process.execPath, [path.join(desktopRoot, "scripts", "stage-vertical-plugins.mjs")]);
 
+// --- product profile ----------------------------------------------------------
+//
+// Writes resources/product.json per BB_PROFILE: per-product userData name and
+// local port (multi-product isolation; see src/product.ts).
+run(process.execPath, [path.join(desktopRoot, "scripts", "stage-product-profile.mjs")]);
+
 // --- bb-video environment: bundled toolchain text + ffmpeg slot -------------
 //
 // Stages <paperclip repo>/skills/bb-video (minus videos/ and .venv/) into
