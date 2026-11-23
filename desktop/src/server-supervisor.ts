@@ -24,6 +24,7 @@ export const DESKTOP_AUTO_INSTALL_KEYS = [
   "tradewind.channels",
   "tradewind.cockpit",
   "tradewind.douyin",
+  "tradewind.intel",
   "tradewind.matrix",
   "tradewind.wechat",
   "walker",
