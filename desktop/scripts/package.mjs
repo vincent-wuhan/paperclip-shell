@@ -75,6 +75,29 @@ if (process.env.BB_PROFILE_PRODUCT_NAME?.trim()) {
   brandOverrides.push(`-c.productName=${process.env.BB_PROFILE_BRAND.trim()}`);
 }
 if (brandOverrides.length > 0) log(STEP, `brand overrides: ${brandOverrides.join(" ")}`);
+
+// The app version is the mother repo's product version for this profile, so
+// what the app reports matches the release line and its changelog.
+// package.json keeps the shell's own number.
+const productIdentity = (() => {
+  const key = process.env.BB_PROFILE?.trim() || "full";
+  const file = path.resolve(desktopRoot, "..", "..", "scripts", "product-versions.json");
+  const product = existsSync(file) ? JSON.parse(readFileSync(file, "utf8"))[key] : undefined;
+  const productVersion = typeof product?.version === "string" ? product.version.trim() : "";
+  if (!/^\d+\.\d+\.\d+$/.test(productVersion)) {
+    throw new Error(
+      `no valid product version for profile "${key}" in ${file} — ` +
+        "the packaged app would report a version that matches no release line",
+    );
+  }
+  return { key, file, productVersion };
+})();
+brandOverrides.push(`-c.extraMetadata.version=${productIdentity.productVersion}`);
+log(
+  STEP,
+  `app version: ${productIdentity.productVersion} ` +
+    `(profile "${productIdentity.key}" from ${path.relative(desktopRoot, productIdentity.file)})`,
+);
 const electronBuilder = path.join(desktopRoot, "node_modules", ".bin", "electron-builder");
 if (!existsSync(electronBuilder)) {
   throw new Error("electron-builder is not installed. Run `npm install` in desktop/ first.");
@@ -165,7 +188,7 @@ function writeUpdateFeed(archName) {
     }
     return;
   }
-  const version = JSON.parse(readFileSync(path.join(desktopRoot, "package.json"), "utf8")).version;
+  const version = productIdentity.productVersion;
   const artifacts = [
     { file: `Paperclip-${version}-${archName}-mac.zip`, channel: "latest-mac.yml" },
     { file: `Paperclip-${version}-${archName}.dmg`, channel: "latest-mac.yml" },
