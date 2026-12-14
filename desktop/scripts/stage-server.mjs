@@ -7,10 +7,13 @@
 // Steps:
 //   1. build @paperclipai/ui and @paperclipai/server with the repo's own scripts
 //   2. pack every workspace package the server depends on (`pnpm pack`)
-//   3. write a stage manifest that points @paperclipai/* at those tarballs and
-//      npm install the runtime closure (--omit=dev) into the stage dir
+//   3. write a stage manifest that points @paperclipai/* at those tarballs,
+//      carry the agent-runtime overrides over to npm, and npm install the
+//      runtime closure (--omit=dev) into the stage dir
 //   4. re-apply the repository's dependency patches (acpx + ACP bridges) with the
 //      repo's own release helper, then verify the patch markers
+//   5. verify the staged tree is runnable, the patch markers are present, and
+//      each agent runtime resolved to the version its ACPX profile qualifies
 //
 // Why not `pnpm deploy`: this pnpm (9.15.4) validates every patchedDependencies
 // entry against the *filtered* deploy graph and hard-fails on the repo's stale
@@ -194,7 +197,7 @@ for (const entry of bundledSkillEntries) {
 cpSync(path.join(repo, "ui", "dist"), path.join(stageDir, "ui-dist"), { recursive: true });
 
 const helperUrl = pathToFileURL(path.join(repo, "scripts", "prepare-bundled-package.mjs")).href;
-const { materializePublishManifest } = await import(helperUrl);
+const { materializePublishManifest, configureBundledProviderOverrides } = await import(helperUrl);
 
 const installManifest = materializePublishManifest(sourceManifest);
 delete installManifest.devDependencies;
@@ -225,6 +228,38 @@ if (existsSync(embeddedPostgresManifest)) {
     ...(embedded.optionalDependencies ?? {}),
   };
 }
+// The ACP bridges declare the agent runtime they were published against, while
+// the repository pins a newer one through a pnpm override. npm does not read
+// pnpm overrides, so a plain npm resolution installs the older runtime and the
+// ACPX installation check rejects every new agent with "runtime version
+// mismatch". The release helper rewrites exactly those overrides into npm's
+// form and validates them against the qualified profiles; reuse it rather than
+// keeping a second copy of the rule here.
+const bundledDependencyList =
+  sourceManifest.bundleDependencies ?? sourceManifest.bundledDependencies ?? [];
+const acpxProfilesPath = path.join(repo, "packages", "paperclip-runner", "acpx-profiles.json");
+const acpxProfileData = existsSync(acpxProfilesPath) ? JSON.parse(readFileSync(acpxProfilesPath, "utf8")) : undefined;
+if (bundledDependencyList.includes("@agentclientprotocol/codex-acp") && !acpxProfileData) {
+  throw new Error(`ACPX profiles not found: ${acpxProfilesPath}`);
+}
+const overridesResult = configureBundledProviderOverrides(
+  installManifest,
+  bundledDependencyList,
+  JSON.parse(readFileSync(path.join(repo, "package.json"), "utf8")),
+  acpxProfileData,
+);
+const acpxProfiles = overridesResult.profiles;
+for (const [key, value] of Object.entries(overridesResult.installManifest.overrides ?? {})) {
+  installManifest.overrides = { ...(installManifest.overrides ?? {}), [key]: value };
+}
+// The overrides only take effect when the closure is installed; a preserved
+// node_modules keeps whatever it was resolved with, which step 5 verifies.
+log(
+  STEP,
+  preservedInstall
+    ? `agent runtime overrides: declared in the manifest; the preserved node_modules is checked in step 5`
+    : `agent runtime overrides: ${acpxProfiles.map((profile) => `${profile.agent} ${profile.agentRuntimePackage}@${profile.agentRuntimeVersion}`).join(", ") || "(none)"}`,
+);
 writeFileSync(path.join(stageDir, "package.json"), `${JSON.stringify(installManifest, null, 2)}\n`);
 
 log(STEP, "installing runtime closure (npm --omit=dev) ...");
@@ -344,6 +379,39 @@ if (!readFileSync(path.join(stageDir, "node_modules", "acpx", "dist", "runtime.j
   throw new Error(`acpx@${acpxManifest.version} runtime is missing the repository patch`);
 }
 log(STEP, `acpx@${acpxManifest.version} patch: present`);
+
+// Each agent runtime must resolve, from its ACP bridge, to the version the
+// qualified profile pins. This is the same lookup the ACPX installation check
+// performs at agent creation, so a pass here means a new agent gets past the
+// "harness test". It also covers a preserved node_modules: an older tree
+// installed before the overrides were carried over is rejected here instead
+// of being packaged and failing on the user's machine.
+for (const profile of acpxProfiles) {
+  const bridgeManifestPath = path.join(stageDir, "node_modules", ...profile.agentServerPackage.split("/"), "package.json");
+  if (!existsSync(bridgeManifestPath)) throw new Error(`${profile.agent} ACP bridge not installed: ${profile.agentServerPackage}`);
+  const { createRequire } = await import("node:module");
+  const issuer = createRequire(bridgeManifestPath);
+  let runtimeManifestPath;
+  try {
+    runtimeManifestPath = issuer.resolve(`${profile.agentRuntimePackage}/package.json`);
+  } catch (error) {
+    if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error;
+    // Not exported: walk up from the package's main entry to its package.json.
+    let dir = path.dirname(issuer.resolve(profile.agentRuntimePackage));
+    for (let depth = 0; depth < 8 && !existsSync(path.join(dir, "package.json")); depth += 1) dir = path.dirname(dir);
+    runtimeManifestPath = path.join(dir, "package.json");
+  }
+  if (!existsSync(runtimeManifestPath)) throw new Error(`${profile.agent} runtime package not found: ${profile.agentRuntimePackage}`);
+  const runtimeVersion = JSON.parse(readFileSync(runtimeManifestPath, "utf8")).version;
+  if (runtimeVersion !== profile.agentRuntimeVersion) {
+    throw new Error(
+      `ACPX ${profile.agent} runtime version mismatch after staging: expected ${profile.agentRuntimeVersion}, received ${runtimeVersion ?? "unknown"} `
+      + `(${path.relative(stageDir, runtimeManifestPath)}). The staged tree was resolved without the agent runtime overrides; `
+      + `re-run without PAPERCLIP_SHELL_SKIP_INSTALL=1 so the closure is installed from the current manifest.`,
+    );
+  }
+  log(STEP, `ACPX ${profile.agent}: ${profile.agentRuntimePackage}@${runtimeVersion} matches its qualified profile`);
+}
 
 log(STEP, `staged @paperclipai/server@${sourceManifest.version} -> ${stageDir}`);
 log(STEP, `size before trim: ${capture("du", ["-sh", stageDir]).split("\t")[0]}`);
