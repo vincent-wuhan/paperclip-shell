@@ -41,6 +41,7 @@ const FULL_PLUGIN_KEYS = [
   "tradewind.douyin",
   "tradewind.intel",
   "tradewind.matrix",
+  "tradewind.dispatch",
   "tradewind.wechat",
   "walker",
   "walker.opskeeper",

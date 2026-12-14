@@ -161,6 +161,15 @@ for (const arch of arches) {
     bundleServer(bundle, archStageDir, archName);
 
     if (!dirOnly) {
+      // The installer is built from this exact bundle, so the bundle must be
+      // signed first. Without a Developer ID, electron-builder only
+      // linker-signs the main executable; signing after the installer is
+      // built (build-console's codesign stage) leaves the dmg carrying an
+      // unsigned app that Gatekeeper reports as damaged.
+      if (process.platform === "darwin") {
+        log(STEP, `signing ${path.basename(bundle)} before building the installer ...`);
+        run("bash", [path.resolve(desktopRoot, "..", "..", "scripts", "sign-macos-app.sh"), bundle]);
+      }
       log(STEP, `building installer from ${path.basename(bundle)} ...`);
       run(electronBuilder, [...targets, arch, "--prepackaged", bundle, ...brandOverrides], {
         cwd: desktopRoot,
