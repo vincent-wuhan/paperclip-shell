@@ -20,6 +20,12 @@ files:
 # the tree into the bundle itself (preserving the postgres dylib symlinks).
 
 asar: true
+# The server bootstrap is executed by the standalone Node the app ships, and a
+# Node that is not Electron cannot open an asar archive: it has to exist as a
+# plain file next to the archive. scripts/package.mjs also signs the bundle
+# before building the installer, so the unpacked copy is covered by that pass.
+asarUnpack:
+  - dist/server-bootstrap.cjs
 npmRebuild: false
 buildDependenciesFromSource: false
 
@@ -45,6 +51,13 @@ extraResources:
   # to <userData>/bbvideo on first launch by dist/bootstrap-bbvideo.mjs.
   - from: resources/bbvideo
     to: bbvideo
+  # Standalone Node the server runs on (staged by scripts/stage-node-runtime.mjs:
+  # the official darwin-arm64 executable and its licence, nothing else). The
+  # supervisor copies it to <userData>/paperclip/bin on launch. Its Node.js
+  # Foundation signature is left intact by the ad-hoc re-sign: codesign --deep
+  # does not descend into Contents/Resources.
+  - from: resources/node-runtime
+    to: node-runtime
 
 mac:
   category: public.app-category.productivity
