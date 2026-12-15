@@ -1,6 +1,17 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync, type WriteStream } from "node:fs";
-import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+  type WriteStream,
+} from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadProductProfile } from "./product.js";
@@ -34,9 +45,29 @@ export const DESKTOP_AUTO_INSTALL_KEYS = [
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
-/** The bundled bootstrap that loads the server with a Node-compatible execPath. */
-export function serverBootstrapEntry(): string {
-  return path.join(moduleDir, "server-bootstrap.cjs");
+/**
+ * The bundled bootstrap that loads the server with a Node-compatible execPath.
+ *
+ * Inside the asar archive when the server runs under Electron (its Node reads
+ * asar natively). A standalone Node cannot open an asar archive, so when the
+ * server is launched with one the file has to come from the unpacked copy
+ * electron-builder places next to it (see `asarUnpack` in electron-builder.yml).
+ */
+export function serverBootstrapEntry(standalone: boolean): string {
+  const insideArchive = path.join(moduleDir, "server-bootstrap.cjs");
+  if (!standalone) return insideArchive;
+  // <app>/Contents/Resources/app.asar/dist/… -> …/app.asar.unpacked/dist/…
+  const archive = `${path.sep}app.asar${path.sep}`;
+  const at = insideArchive.lastIndexOf(archive);
+  if (at === -1) return insideArchive; // not in an archive (dev): the file is on disk as is
+  const unpacked = `${insideArchive.slice(0, at)}${path.sep}app.asar.unpacked${path.sep}${insideArchive.slice(at + archive.length)}`;
+  if (!existsSync(unpacked)) {
+    throw new Error(
+      `server bootstrap is not available outside the app archive: ${unpacked}. ` +
+        "A standalone Node cannot read app.asar; declare dist/server-bootstrap.cjs under asarUnpack.",
+    );
+  }
+  return unpacked;
 }
 
 export interface SupervisorOptions {
@@ -56,6 +87,9 @@ export interface StartedServer {
 
 const HEALTH_TIMEOUT_MS = Number(process.env.PAPERCLIP_DESKTOP_HEALTH_TIMEOUT_MS ?? 240_000);
 const SHUTDOWN_TIMEOUT_MS = 15_000;
+// First-launch toolchain copy: a few seconds on a cold disk. The call is
+// synchronous, so a hang here would stall startup with nothing in server.log.
+const BOOTSTRAP_TIMEOUT_MS = 60_000;
 // 端口按产品隔离：product.json（BB_PROFILE 装配）优先，env 次之，默认 3187。
 // 不隔离则多产品共抢 3187，后启动者连不上或互相顶掉（2026-11-22 悦铭/业务台冲突实录）。
 const DEFAULT_PORT = Number(process.env.PAPERCLIP_DESKTOP_PORT ?? loadProductProfile().port ?? 3187);
@@ -63,20 +97,30 @@ const DEFAULT_PORT = Number(process.env.PAPERCLIP_DESKTOP_PORT ?? loadProductPro
 /**
  * Run scripts/bootstrap-bbvideo.mjs (userData copy of the bundled toolchain
  * and ffmpeg) before the server starts. Failures are logged only.
+ *
+ * This always runs under the Electron binary, whatever runtime the server
+ * itself uses: without ELECTRON_RUN_AS_NODE the binary starts as a GUI app
+ * that never exits, and because this call is synchronous the whole startup
+ * stalls behind it with no server log at all.
  */
-function bootstrapBbvideo(env: NodeJS.ProcessEnv, standaloneNode: string | undefined): void {
+function bootstrapBbvideo(env: NodeJS.ProcessEnv): void {
   // build.mjs copies scripts/bootstrap-bbvideo.mjs into dist/, so this
   // resolves both in dev (dist bundle) and in the packaged app.
   const script = path.join(moduleDir, "bootstrap-bbvideo.mjs");
   if (!existsSync(script)) return; // layout without the script: skip silently
   try {
-    const childEnv: NodeJS.ProcessEnv = { ...env };
-    if (!standaloneNode) childEnv.ELECTRON_RUN_AS_NODE = "1";
-    else delete childEnv.ELECTRON_RUN_AS_NODE;
+    const childEnv: NodeJS.ProcessEnv = { ...env, ELECTRON_RUN_AS_NODE: "1" };
     const result = spawnSync(process.execPath, [script, "--resources", path.dirname(bbvideoResourcesRoot()), "--user-data", path.dirname(bbvideoHome())], {
       encoding: "utf8",
       env: childEnv,
+      timeout: BOOTSTRAP_TIMEOUT_MS,
     });
+    if (result.error) {
+      // A timeout is reported as an error with signal SIGTERM; the copy is
+      // best-effort and re-runs on the next launch, so this must not block.
+      console.error(`[bbvideo] bootstrap ${result.error.name === "TimeoutError" ? `timed out after ${BOOTSTRAP_TIMEOUT_MS}ms` : `failed (non-fatal)`}: ${result.error.message}`);
+      return;
+    }
     if (result.status !== 0) {
       console.error(`[bbvideo] bootstrap exited ${result.status}: ${result.stderr ?? ""}`);
     }
@@ -114,12 +158,74 @@ function serverEnv(port: number, userPath: string): NodeJS.ProcessEnv {
   };
 }
 
+/**
+ * Where the bundled standalone Node lives inside the app (staged by
+ * scripts/stage-node-runtime.mjs, shipped as extraResources).
+ */
+export function bundledNodeSource(): string | null {
+  const file = path.join(process.resourcesPath, "node-runtime", "bin", "node");
+  return existsSync(file) ? file : null;
+}
+
+/**
+ * Make the bundled standalone Node runnable and return its path.
+ *
+ * The server must run from a real Node executable, not from Electron's
+ * embedded one: the agent runtime authenticates the executable it launches
+ * its sidecar from, and on macOS requires that the path it hands down equals
+ * the sidecar's own process.execPath. Electron's runtime reaches the server
+ * through a shell shim that execs the app binary, so those paths never match
+ * and every agent run fails with "Verified runtime executable path is
+ * invalid".
+ *
+ * The executable is copied into <userData>/paperclip/bin rather than run in
+ * place. The agent supervisor materializes a private, read-only copy of it
+ * next to itself, which needs a writable directory of the user's own; inside
+ * the signed bundle that is not available (and fails outright on a read-only
+ * mount). The copy is refreshed when the bundled binary's digest changes.
+ *
+ * The returned path is realpath-resolved because the supervisor compares the
+ * path it passes down against process.execPath character for character, and a
+ * symlinked directory (e.g. /var or /tmp on macOS) would make them differ.
+ */
+export function materializeBundledNode(): string | null {
+  const source = bundledNodeSource();
+  if (!source) return null;
+  const binDir = path.join(dataHome(), "bin");
+  const target = path.join(binDir, "node");
+  try {
+    mkdirSync(binDir, { recursive: true });
+    const digest = (file: string): string => createHash("sha256").update(readFileSync(file)).digest("hex");
+    const wanted = digest(source);
+    let current = "";
+    try { current = digest(target); } catch { current = ""; }
+    if (current !== wanted) {
+      // Copy beside the target, then rename: a half-written executable is never
+      // the one a concurrent launch would pick up.
+      const staging = path.join(binDir, `.node-${process.pid}.tmp`);
+      copyFileSync(source, staging);
+      chmodSync(staging, 0o755);
+      renameSync(staging, target);
+    }
+    return realpathSync(target);
+  } catch (error) {
+    console.error(`[desktop] bundled Node could not be materialized, falling back to Electron's runtime: ${error}`);
+    return null;
+  }
+}
+
 export async function startServer(options: SupervisorOptions = {}): Promise<StartedServer> {
   const port = options.port ?? DEFAULT_PORT;
   mkdirSync(logsDir(), { recursive: true });
   const logStream: WriteStream = createWriteStream(serverLogFile(), { flags: "a" });
 
-  const standaloneNode = process.env.PAPERCLIP_DESKTOP_NODE_BIN?.trim();
+  // An operator-supplied runtime wins; otherwise the bundled standalone Node;
+  // Electron's embedded runtime is the last resort (dev builds without a
+  // staged runtime, or a failed copy). Agents cannot start under the fallback.
+  const standaloneNode =
+    process.env.PAPERCLIP_DESKTOP_NODE_BIN?.trim() ||
+    materializeBundledNode() ||
+    undefined;
   const command = standaloneNode || process.execPath;
   const userPath = resolveUserPath();
   options.onEnvResolved?.({
@@ -182,13 +288,13 @@ export async function startServer(options: SupervisorOptions = {}): Promise<Star
   // bundled toolchain/ffmpeg BEFORE the server spawns (synchronous; a failure
   // is logged and must not block startup), then expose the stable paths and
   // prepend the bin dir so bare `ffmpeg` resolves to the bundled binary.
-  bootstrapBbvideo(env, standaloneNode);
+  bootstrapBbvideo(env);
   const bbBin = path.join(bbvideoHome(), "bin");
   env.BB_VIDEO_HOME = path.join(bbvideoHome(), "toolchain");
   env.BB_VIDEO_PYTHON ??= "python3";
   env.PATH = [bbBin, env.PATH].filter(Boolean).join(":");
 
-  const child: ChildProcess = spawn(command, [serverBootstrapEntry()], {
+  const child: ChildProcess = spawn(command, [serverBootstrapEntry(Boolean(standaloneNode))], {
     cwd: serverRoot(),
     env,
     stdio: ["ignore", "pipe", "pipe"],
