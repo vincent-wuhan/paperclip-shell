@@ -2,9 +2,14 @@
 // Preflight gate: prove the runtime we intend to ship can actually run the
 // staged server before we spend time packaging.
 //
-//  1. Electron's built-in Node version >= Paperclip's MINIMUM_NODE_VERSION
-//  2. Native deps (sharp, embedded-postgres) load under that runtime
-//  3. Staged tree is present (see stage-server.mjs)
+//  1. The bundled standalone Node is staged, and its version >= Paperclip's
+//     MINIMUM_NODE_VERSION (the packaged app spawns the server with it; agents
+//     cannot start under Electron's embedded Node)
+//  2. Staged tree is present (see stage-server.mjs)
+//  3. Native deps (sharp, embedded-postgres) load under that same runtime
+//
+// With PAPERCLIP_DESKTOP_NO_BUNDLED_NODE=1 the bundled Node is optional and the
+// probes fall back to Electron's built-in Node (dev builds only).
 //
 // Exit code 1 on any failure. Set PAPERCLIP_DESKTOP_ALLOW_OLD_NODE=1 to warn
 // instead of failing on the version check (not recommended).
@@ -14,6 +19,7 @@ import path from "node:path";
 import {
   capture,
   compareNodeVersions,
+  desktopRoot,
   log,
   MINIMUM_NODE_VERSION,
   resolveElectronBinary,
@@ -51,10 +57,37 @@ const repo = resolvePaperclipRepo();
 const electron = resolveElectronBinary();
 log(STEP, `electron: ${electron}`);
 
+// The runtime the packaged app actually spawns the server with: the bundled
+// standalone Node (staged by scripts/stage-node-runtime.mjs). The agent runtime
+// cannot start under Electron's embedded Node, so a package without it is not
+// shippable; dev builds may opt out with PAPERCLIP_DESKTOP_NO_BUNDLED_NODE=1.
+const bundledNode = path.join(desktopRoot, "resources", "node-runtime", "bin", "node");
+const bundledNodeRequired = process.env.PAPERCLIP_DESKTOP_NO_BUNDLED_NODE !== "1";
+const bundledNodePresent = existsSync(bundledNode);
+log(
+  STEP,
+  bundledNodePresent
+    ? `bundled Node: ${bundledNode}`
+    : `bundled Node: not staged${bundledNodeRequired ? "" : " (PAPERCLIP_DESKTOP_NO_BUNDLED_NODE=1)"}`,
+);
+if (!bundledNodePresent && bundledNodeRequired) {
+  check("bundled standalone Node is staged", () => {
+    throw new Error(
+      `missing ${bundledNode}. Agents cannot start under Electron's embedded Node ` +
+        `(the agent runtime rejects its shim: "Verified runtime executable path is invalid"). ` +
+        `Run scripts/stage-node-runtime.mjs (part of \`npm run stage\`).`,
+    );
+  });
+}
+
+// Every probe below runs on the runtime the package will really use.
+const shippingRuntime = bundledNodePresent ? bundledNode : electron;
+const shippingRuntimeEnv = bundledNodePresent
+  ? { ...process.env }
+  : { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+
 // --- 1. Node version of the runtime we will spawn -------------------------
-const nodeVersion = capture(electron, ["-p", "process.versions.node"], {
-  env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-});
+const nodeVersion = capture(shippingRuntime, ["-p", "process.versions.node"], { env: shippingRuntimeEnv });
 check(
   `runtime Node >= ${MINIMUM_NODE_VERSION}`,
   () => {
@@ -67,7 +100,7 @@ check(
           `Set PAPERCLIP_DESKTOP_NODE_BIN to a standalone Node ${MINIMUM_NODE_VERSION}+ runtime.`,
       );
     }
-    return `v${nodeVersion}`;
+    return `v${nodeVersion} (${bundledNodePresent ? "bundled standalone Node" : "Electron"})`;
   },
 );
 
@@ -126,14 +159,14 @@ process.stdout.write(JSON.stringify({ ok: true, loaded }));
 `;
   check("critical deps require() under shipping runtime", () => {
     const out = capture(
-      electron,
+      shippingRuntime,
       [
         "-e",
         probeScript,
         path.join(stageDir, "package.json"),
       ],
       {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        env: shippingRuntimeEnv,
         cwd: stageDir,
         maxBuffer: 16 * 1024 * 1024,
       },
@@ -145,7 +178,7 @@ process.stdout.write(JSON.stringify({ ok: true, loaded }));
 
   check("sharp native binding loads (libvips)", () => {
     const out = capture(
-      electron,
+      shippingRuntime,
       [
         "-e",
         `const { createRequire } = require("node:module");
@@ -153,7 +186,7 @@ const sharp = createRequire(process.argv[1])("sharp");
 process.stdout.write(JSON.stringify({ vips: sharp.versions?.vips ?? null, sharp: sharp.versions?.sharp ?? null }));`,
         path.join(stageDir, "package.json"),
       ],
-      { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, cwd: stageDir },
+      { env: shippingRuntimeEnv, cwd: stageDir },
     );
     const parsed = JSON.parse(out.slice(out.indexOf("{")));
     if (!parsed.vips) throw new Error("sharp loaded but reported no libvips version");
@@ -163,9 +196,7 @@ process.stdout.write(JSON.stringify({ vips: sharp.versions?.vips ?? null, sharp:
 
 // --- 4. Report the runtime identity we will record in the build ----------
 const versions = JSON.parse(
-  capture(electron, ["-p", "JSON.stringify(process.versions)"], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  }),
+  capture(shippingRuntime, ["-p", "JSON.stringify(process.versions)"], { env: shippingRuntimeEnv }),
 );
 
 log(
