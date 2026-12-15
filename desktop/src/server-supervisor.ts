@@ -77,6 +77,14 @@ export interface SupervisorOptions {
   onExit?: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
   /** Reported once the shell PATH has been resolved, before the spawn. */
   onEnvResolved?: (info: { pathSource: string; pathEntries: number }) => void;
+  /**
+   * Reported as soon as the server process exists, long before it is healthy.
+   * Hands over the same stop() the resolved supervisor carries, so the caller
+   * can end the process if the app quits while startServer() is still waiting
+   * for the health check. Without it a quit during that window leaves the
+   * server running with no parent, holding the port and the database.
+   */
+  onSpawned?: (stop: () => Promise<void>) => void;
 }
 
 export interface StartedServer {
@@ -335,6 +343,7 @@ export async function startServer(options: SupervisorOptions = {}): Promise<Star
       child.kill("SIGTERM");
     });
   };
+  options.onSpawned?.(stop);
 
   const deadline = Date.now() + HEALTH_TIMEOUT_MS;
   let lastError: unknown = null;

@@ -54,6 +54,14 @@ if (userDataOverride) {
 
 let mainWindow: BrowserWindow | null = null;
 let supervisor: StartedServer | null = null;
+/**
+ * Stop handle for the server process from the moment it is spawned, before
+ * startServer() resolves. The loading window is on screen during that window
+ * and the user can quit; `supervisor` is still null then, and a quit that only
+ * looked at `supervisor` left the process running with no parent, holding the
+ * port and the database.
+ */
+let spawnedServerStop: (() => Promise<void>) | null = null;
 let tray: ShellTray | null = null;
 let quitting = false;
 let serverVersion: string | null = null;
@@ -338,10 +346,19 @@ async function setLoadingStage(stage: string, detail?: string): Promise<void> {
   }
 }
 
+/** Stop the server whether or not it ever became healthy. Safe to call twice. */
+async function stopServer(): Promise<void> {
+  const stopSpawned = spawnedServerStop;
+  const resolved = supervisor;
+  spawnedServerStop = null;
+  supervisor = null;
+  await stopSpawned?.();
+  await resolved?.stop();
+}
+
 async function restartServer(): Promise<void> {
   if (!mainWindow) return;
-  await supervisor?.stop();
-  supervisor = null;
+  await stopServer();
   serverVersion = null;
   setTrayState({ phase: "starting" });
   // Re-read the login shell: the user may have installed a CLI since launch.
@@ -369,7 +386,10 @@ async function boot(): Promise<void> {
     assertServerStaged();
     log(`server root: ${serverRoot()}`);
     await setLoadingStage("env");
-    supervisor = await startServer({
+    const started = await startServer({
+      onSpawned: (stop) => {
+        spawnedServerStop = stop;
+      },
       onEnvResolved: ({ pathSource, pathEntries }) => {
         log(`PATH from ${pathSource} (${pathEntries} entries)`);
         void setLoadingStage("server", `PATH from ${pathSource}`);
@@ -392,6 +412,14 @@ async function boot(): Promise<void> {
         }
       },
     });
+    // The process is healthy; from here the resolved supervisor owns stopping it.
+    spawnedServerStop = null;
+    supervisor = started;
+    if (quitting) {
+      // The user quit while the health check was still running: stopServer()
+      // already ended the process through the early handle. Do not load the UI.
+      return;
+    }
     log(`server ready on ${supervisor.baseUrl}`);
     serverVersion = await fetchServerVersion(supervisor.baseUrl);
     log(`server version: ${serverVersion ?? "unknown"}`);
@@ -405,7 +433,7 @@ async function boot(): Promise<void> {
       const ok = title.rootChildren > 0;
       log(`${ok ? "PASS" : "FAIL"} smoke: ui mounted (rootChildren=${title.rootChildren}, href=${title.href})`);
       quitting = true;
-      await supervisor.stop();
+      await stopServer();
       app.exit(ok ? 0 : 1);
     } else if (VERIFY) {
       const failures = await runVerification({
@@ -419,7 +447,7 @@ async function boot(): Promise<void> {
         },
       });
       quitting = true;
-      await supervisor?.stop();
+      await stopServer();
       app.exit(failures === 0 ? 0 : 1);
     }
   } catch (error) {
@@ -438,7 +466,7 @@ async function boot(): Promise<void> {
     );
     if (SMOKE || VERIFY) {
       quitting = true;
-      await supervisor?.stop();
+      await stopServer();
       app.exit(1);
     } else {
       void dialog.showMessageBox({ type: "error", message: "Benyue Console couldn’t start", detail: message });
@@ -462,10 +490,10 @@ if (!gotLock) {
   });
 
   app.on("before-quit", (event) => {
-    if (quitting || !supervisor) return;
+    if (quitting || (!supervisor && !spawnedServerStop)) return;
     event.preventDefault();
     quitting = true;
-    void supervisor.stop().then(() => app.quit());
+    void stopServer().then(() => app.quit());
   });
 
   void app.whenReady().then(async () => {
